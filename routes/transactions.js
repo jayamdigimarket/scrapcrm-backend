@@ -194,16 +194,19 @@ router.post('/purchases', auth, async (req, res) => {
       igst     += +item.igst_amount  || 0;
     });
     const total = subtotal + cgst + sgst + igst;
+    const ptText = String(d.payment_terms || '30 days');
+    const ptDays = /immediate|cod|cash/i.test(ptText) ? 0 : parseInt(ptText.match(/\d+/)?.[0] || '30');
     const dueDate = new Date(d.purchase_date);
-    dueDate.setDate(dueDate.getDate() + (d.payment_terms || 7));
+    dueDate.setDate(dueDate.getDate() + ptDays);
 
     const [r] = await conn.query('INSERT INTO purchases SET ?', [{
       branch_id: branch, purchase_number: purNo,
       purchase_date: d.purchase_date, supplier_id: d.supplier_id,
+      supplier_invoice_no: d.supplier_invoice_no || null,
       vehicle_number: d.vehicle_number, driver_name: d.driver_name,
       subtotal, cgst_amount: cgst, sgst_amount: sgst, igst_amount: igst,
       total_amount: total, balance_due: total, payment_status: 'Unpaid',
-      payment_terms: d.payment_terms||7, due_date: dueDate,
+      payment_terms: ptText, due_date: dueDate,
       notes: d.notes, created_by: req.user.id,
     }]);
 
@@ -237,14 +240,32 @@ router.post('/purchases', auth, async (req, res) => {
     // Auto-create backdated PO for Non-GST supplier
     let autoPoId = null;
     if (!isGST) {
-      const poNo = await nextDocNumber(branch, 'PO');
+      // Use the same serial as the purchase number (e.g. PUR/003 -> PO/003)
+      const m = purNo.match(/\/(\d+)\/([^/]+)$/);
+      let poNo = null;
+      if (m) {
+        const [[ds]] = await conn.query(
+          "SELECT prefix FROM doc_series WHERE branch_id=? AND doc_type='PO' AND financial_year=?",
+          [branch, m[2]]);
+        if (ds) {
+          const candidate = `${ds.prefix}/${m[1]}/${m[2]}`;
+          const [[clash]] = await conn.query('SELECT id FROM purchase_orders WHERE po_number=?', [candidate]);
+          if (!clash) {
+            poNo = candidate;
+            await conn.query(
+              "UPDATE doc_series SET last_number=GREATEST(last_number,?) WHERE branch_id=? AND doc_type='PO' AND financial_year=?",
+              [parseInt(m[1], 10), branch, m[2]]);
+          }
+        }
+      }
+      if (!poNo) poNo = await nextDocNumber(branch, 'PO');
       const [po] = await conn.query('INSERT INTO purchase_orders SET ?', [{
         branch_id: branch, po_number: poNo, po_date: d.purchase_date,
         supplier_id: d.supplier_id, supplier_type: 'Non-GST',
         is_auto_generated: 1, linked_purchase_id: r.insertId,
         subtotal, cgst_amount: 0, sgst_amount: 0, igst_amount: 0,
         total_amount: subtotal, status: 'Received', created_by: req.user.id,
-        payment_terms: d.payment_terms || 7,
+        payment_terms: ptText,
         incoterms: d.incoterms || 'FOR Destination',
         vehicle_number: d.vehicle_number || '',
         driver_name: d.driver_name || '',
