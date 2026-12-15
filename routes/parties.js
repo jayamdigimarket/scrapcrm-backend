@@ -2,6 +2,60 @@ const router = require('express').Router();
 const auth   = require('../middleware/auth');
 const db     = require('../config/db');
 
+// ── LEDGER HELPERS ────────────────────────────────────────
+const num = v => parseFloat(v) || 0;
+const pad = n => String(n).padStart(2, '0');
+// 'YYYY-MM-DD' for a Date (local parts, as mysql2 builds DATE values) or a string
+const dstr = d => {
+  if (!d) return '';
+  if (typeof d === 'string') return d.slice(0, 10);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+};
+const idList = rows => rows.map(r => r.id);
+
+// Attach item lines (name, unit, qty, rate, value) to ledger rows of one type
+async function attachItems(rows, sql) {
+  if (!rows.length) return;
+  const [items] = await db.query(sql, [idList(rows)]);
+  const byDoc = {};
+  items.forEach(it => {
+    (byDoc[it.doc_id] = byDoc[it.doc_id] || []).push({
+      name: it.item_name || '—', unit: it.unit || '',
+      quantity: num(it.quantity), rate: num(it.rate),
+      total: num(it.total_value) || num(it.taxable_value),
+    });
+  });
+  rows.forEach(r => { r.items = byDoc[r.id] || []; });
+}
+
+// Common finishing: sort, running balance over ALL history, then apply date range.
+// opening_balance of the returned statement = balance just before `from`.
+function finishLedger(all, openingBase, from, to) {
+  all.forEach((t, i) => { t._i = i; });
+  all.sort((a, b) => (new Date(a.date) - new Date(b.date)) || (a._i - b._i));
+  let balance = num(openingBase);
+  let opening = balance;
+  const out = [];
+  let totalDebit = 0, totalCredit = 0;
+  for (const t of all) {
+    const debit = num(t.debit), credit = num(t.credit);
+    balance += debit - credit;
+    const d = dstr(t.date);
+    if (from && d < from) { opening = balance; continue; }
+    if (to && d > to) continue;
+    totalDebit += debit; totalCredit += credit;
+    out.push({ ...t, doc_date: t.date, debit, credit, balance: parseFloat(balance.toFixed(2)) });
+  }
+  // closing balance = running balance at the end of the selected range
+  const closing = out.length ? out[out.length - 1].balance : parseFloat(opening.toFixed(2));
+  return {
+    transactions: out,
+    opening_balance: parseFloat(opening.toFixed(2)),
+    closing_balance: closing,
+    total_debit: totalDebit, total_credit: totalCredit,
+  };
+}
+
 // ── CUSTOMERS ─────────────────────────────────────────────
 
 router.get('/customers', auth, async (req, res) => {
@@ -139,7 +193,8 @@ router.delete('/customers/:id', auth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// Customer ledger — fixed numeric conversion
+// Customer ledger — date-wise, with item details for invoices / credit notes
+// Debit = invoice (customer owes), Credit = payment / credit note. Balance > 0 = customer owes us.
 router.get('/customers/:id/ledger', auth, async (req, res) => {
   try {
     const { from, to } = req.query;
@@ -147,48 +202,33 @@ router.get('/customers/:id/ledger', auth, async (req, res) => {
     if (!customer.length) return res.status(404).json({ error: 'Not found' });
 
     const [invoices] = await db.query(`
-      SELECT 'Invoice' as type, invoice_number as doc_no, invoice_date as doc_date,
-        total_amount as debit, 0 as credit, payment_status as status
-      FROM invoices WHERE customer_id=?
-      ${from ? 'AND invoice_date>=?' : ''} ${to ? 'AND invoice_date<=?' : ''}
-      ORDER BY invoice_date`,
-      [req.params.id, ...(from?[from]:[]), ...(to?[to]:[])]);
-
+      SELECT id, 'Invoice' as type, invoice_number as doc_no, invoice_date as date,
+        total_amount as debit, 0 as credit, payment_status as status, po_reference as reference
+      FROM invoices WHERE customer_id=?`, [req.params.id]);
     const [payments] = await db.query(`
-      SELECT 'Payment' as type, payment_number as doc_no, payment_date as doc_date,
-        0 as debit, amount as credit, 'Paid' as status
-      FROM payments WHERE party_type='customer' AND party_id=?
-      ${from ? 'AND payment_date>=?' : ''} ${to ? 'AND payment_date<=?' : ''}
-      ORDER BY payment_date`,
-      [req.params.id, ...(from?[from]:[]), ...(to?[to]:[])]);
-
+      SELECT p.id, 'Payment' as type, p.payment_number as doc_no,
+        p.payment_date as date, 0 as debit, p.amount as credit, p.payment_mode as status,
+        NULLIF(p.reference_number,'') as reference, i.invoice_number as against
+      FROM payments p LEFT JOIN invoices i ON i.id=p.invoice_id
+      WHERE p.party_type='customer' AND p.party_id=?`, [req.params.id]);
     const [cns] = await db.query(`
-      SELECT 'Credit Note' as type, cn_number as doc_no, cn_date as doc_date,
+      SELECT id, 'Credit Note' as type, cn_number as doc_no, cn_date as date,
         0 as debit, total_amount as credit, status
-      FROM credit_notes WHERE customer_id=? ORDER BY cn_date`, [req.params.id]);
+      FROM credit_notes WHERE customer_id=?`, [req.params.id]);
 
-    const allTx = [...invoices, ...payments, ...cns]
-      .sort((a,b) => new Date(a.doc_date) - new Date(b.doc_date));
+    await attachItems(invoices, `
+      SELECT ii.invoice_id as doc_id, COALESCE(m.name, ii.description) as item_name, m.unit,
+        ii.quantity, ii.rate, ii.taxable_value, ii.total_value
+      FROM invoice_items ii LEFT JOIN materials m ON m.id=ii.material_id
+      WHERE ii.invoice_id IN (?) ORDER BY ii.id`);
+    await attachItems(cns, `
+      SELECT ci.cn_id as doc_id, m.name as item_name, m.unit,
+        ci.quantity, ci.rate, ci.taxable_value, ci.total_value
+      FROM credit_note_items ci LEFT JOIN materials m ON m.id=ci.material_id
+      WHERE ci.cn_id IN (?) ORDER BY ci.id`);
 
-    // FIX: use parseFloat to ensure numeric — prevents NaN from string arithmetic
-    let balance = parseFloat(customer[0].opening_balance) || 0;
-    const ledger = allTx.map(tx => {
-      const debit  = parseFloat(tx.debit)  || 0;
-      const credit = parseFloat(tx.credit) || 0;
-      balance = balance + debit - credit;
-      return {
-        ...tx,
-        debit:   debit,
-        credit:  credit,
-        balance: parseFloat(balance.toFixed(2)),
-      };
-    });
-
-    res.json({
-      customer: customer[0],
-      ledger,
-      closing_balance: parseFloat(balance.toFixed(2)),
-    });
+    const result = finishLedger([...invoices, ...payments, ...cns], customer[0].opening_balance, from, to);
+    res.json({ customer: customer[0], ledger: result.transactions, ...result });
   } catch (e) {
     console.error('Customer ledger error:', e.message);
     res.status(500).json({ error: e.message });
@@ -258,56 +298,54 @@ router.put('/suppliers/:id', auth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// Supplier ledger — fixed numeric conversion
+// Supplier ledger — date-wise, with item details for purchases / debit notes
+// Debit column holds purchases (we owe), Credit holds payments / advances / debit notes.
+// Balance > 0 = we owe the supplier (payable).
 router.get('/suppliers/:id/ledger', auth, async (req, res) => {
   try {
+    const { from, to } = req.query;
     const [supplier] = await db.query('SELECT * FROM suppliers WHERE id=?', [req.params.id]);
     if (!supplier.length) return res.status(404).json({ error: 'Not found' });
 
-    // Purchases (Dr - we owe supplier)
-    const [purchases] = await db.query(`
-      SELECT 'Purchase' as type, purchase_number as doc_no, purchase_date as date,
-        total_amount as debit, 0 as credit, balance_due, payment_status
-      FROM purchases WHERE supplier_id=? ORDER BY purchase_date`, [req.params.id]);
-
-    // Payments (Cr - we paid supplier)
+    const [purchasesRaw] = await db.query('SELECT * FROM purchases WHERE supplier_id=?', [req.params.id]);
+    const purchases = purchasesRaw.map(p => ({
+      id: p.id, type: 'Purchase', doc_no: p.purchase_number, date: p.purchase_date,
+      supplier_invoice_no: p.supplier_invoice_no || '', reference: p.supplier_invoice_no || null,
+      debit: p.total_amount, credit: 0, balance_due: p.balance_due, payment_status: p.payment_status,
+    }));
     const [payments] = await db.query(`
-      SELECT 'Payment' as type, COALESCE(reference_number,id) as doc_no, payment_date as date,
-        0 as debit, amount as credit, 0 as balance_due, payment_mode as payment_status
-      FROM payments WHERE party_id=? AND party_type='supplier' ORDER BY payment_date`, [req.params.id]);
-
-    // Advances (Cr - advance paid)
+      SELECT p.id, 'Payment' as type, p.payment_number as doc_no,
+        p.payment_date as date, 0 as debit, p.amount as credit, 0 as balance_due, p.payment_mode as payment_status,
+        NULLIF(p.reference_number,'') as reference, pu.purchase_number as against
+      FROM payments p LEFT JOIN purchases pu ON pu.id=p.purchase_id
+      WHERE p.party_id=? AND p.party_type='supplier'`, [req.params.id]);
     const [advances] = await db.query(`
-      SELECT 'Advance' as type, COALESCE(reference_number,id) as doc_no, advance_date as date,
-        0 as debit, amount as credit, balance_amount as balance_due, payment_mode as payment_status
-      FROM supplier_advances WHERE supplier_id=? ORDER BY advance_date`, [req.params.id]);
-
-    // Debit Notes (Cr - deducted from payable)
+      SELECT id, 'Advance' as type, CONCAT('ADV-', id) as doc_no, NULLIF(reference_number,'') as reference,
+        advance_date as date, 0 as debit, amount as credit, balance_amount as balance_due, payment_mode as payment_status
+      FROM supplier_advances WHERE supplier_id=?`, [req.params.id]);
     const [debits] = await db.query(`
-      SELECT 'Debit Note' as type, dn_number as doc_no, dn_date as date,
-        0 as debit, total_amount as credit, 0 as balance_due, status as payment_status
-      FROM debit_notes WHERE supplier_id=? ORDER BY dn_date`, [req.params.id]);
+      SELECT id, 'Debit Note' as type, dn_number as doc_no, dn_date as date,
+        0 as debit, 0 as credit, total_amount as dn_amount, 0 as balance_due, status as payment_status
+      FROM debit_notes WHERE supplier_id=?`, [req.params.id]);
+    debits.forEach(d => { d.credit = d.dn_amount; });
 
-    // Combine and sort all transactions
-    const all = [...purchases, ...payments, ...advances, ...debits]
-      .sort((a,b) => new Date(a.date) - new Date(b.date));
+    await attachItems(purchases, `
+      SELECT pi.purchase_id as doc_id, m.name as item_name, m.unit,
+        pi.quantity, pi.rate, pi.taxable_value, pi.total_value
+      FROM purchase_items pi LEFT JOIN materials m ON m.id=pi.material_id
+      WHERE pi.purchase_id IN (?) ORDER BY pi.id`);
+    await attachItems(debits, `
+      SELECT di.dn_id as doc_id, m.name as item_name, m.unit,
+        di.quantity, di.rate, di.taxable_value, di.total_value
+      FROM debit_note_items di LEFT JOIN materials m ON m.id=di.material_id
+      WHERE di.dn_id IN (?) ORDER BY di.id`);
 
-    // Calculate running balance
-    let balance = parseFloat(supplier[0].opening_balance) || 0;
-    const transactions = all.map(t => {
-      balance += (parseFloat(t.debit)||0) - (parseFloat(t.credit)||0);
-      return { ...t, balance: balance.toFixed(2) };
-    });
-
-    res.json({
-      supplier: supplier[0],
-      transactions,
-      opening_balance: supplier[0].opening_balance || 0,
-      closing_balance: balance,
-    });
-  } catch(e) { res.status(500).json({ error: e.message }); }
+    const result = finishLedger([...purchases, ...payments, ...advances, ...debits], supplier[0].opening_balance, from, to);
+    res.json({ supplier: supplier[0], ledger: result.transactions, ...result });
+  } catch (e) {
+    console.error('Supplier ledger error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
 });
-
-
 
 module.exports = router;

@@ -47,6 +47,27 @@ router.get('/', auth, async (req, res) => {
     // GST Payable = GST paid on purchases (input tax / what we owe to govt net)
     const [[gstPay]]     = await db.query(`SELECT COALESCE(SUM(cgst_amount+sgst_amount+igst_amount),0) v FROM purchases WHERE branch_id=? AND purchase_date BETWEEN ? AND ?`, [branch,dateFrom,dateTo]);
 
+    // ── Profit & Loss (GST is a pass-through, so it is excluded from profit) ──
+    // Sales (excl. GST) less applied credit notes
+    const [[salesEx]] = await db.query(`SELECT COALESCE(SUM(subtotal),0) v FROM invoices WHERE branch_id=? AND invoice_date BETWEEN ? AND ?`, [branch,dateFrom,dateTo]);
+    const [[cnEx]]    = await db.query(`SELECT COALESCE(SUM(subtotal),0) v FROM credit_notes WHERE branch_id=? AND status='Applied' AND cn_date BETWEEN ? AND ?`, [branch,dateFrom,dateTo]).catch(()=>[[{v:0}]]);
+    const [[purEx]]   = await db.query(`SELECT COALESCE(SUM(subtotal),0) v FROM purchases WHERE branch_id=? AND purchase_date BETWEEN ? AND ?`, [branch,dateFrom,dateTo]);
+    // Cost of goods SOLD = qty sold in the period x weighted-average purchase cost of that material
+    const [[cogsRow]] = await db.query(`
+      SELECT COALESCE(SUM(ii.quantity * COALESCE(
+        (SELECT SUM(pi.taxable_value)/NULLIF(SUM(pi.quantity),0)
+           FROM purchase_items pi JOIN purchases p ON p.id=pi.purchase_id
+          WHERE pi.material_id=ii.material_id AND p.branch_id=?),
+        m.purchase_rate, 0)),0) v
+      FROM invoice_items ii
+      JOIN invoices i ON i.id=ii.invoice_id
+      JOIN materials m ON m.id=ii.material_id
+      WHERE i.branch_id=? AND i.invoice_date BETWEEN ? AND ?`, [branch,branch,dateFrom,dateTo]);
+    const salesNet   = (parseFloat(salesEx.v)||0) - (parseFloat(cnEx.v)||0);
+    const cogsVal    = parseFloat(cogsRow.v)||0;
+    const grossProfit= salesNet - cogsVal;
+    const netProfitVal = grossProfit - (parseFloat(expenses.v)||0) - (parseFloat(wages.v)||0);
+
     // ── Product sales ─────────────────────────────────────────────────────────
     const [product_sales] = await db.query(`
       SELECT m.name as material_name,
@@ -161,7 +182,12 @@ router.get('/', auth, async (req, res) => {
         purchases:     parseFloat(purchases.v)||0,
         expenses:      parseFloat(expenses.v)||0,
         wages:         parseFloat(wages.v)||0,
-        net_profit:    (parseFloat(sales.v)||0) - (parseFloat(purchases.v)||0) - (parseFloat(expenses.v)||0) - (parseFloat(wages.v)||0),
+        sales_ex_gst:  salesNet,
+        purchases_ex_gst: parseFloat(purEx.v)||0,
+        cogs:          cogsVal,
+        gross_profit:  grossProfit,
+        net_profit:    netProfitVal,
+        net_gst_payable: (parseFloat(gstRec.v)||0) - (parseFloat(gstPay.v)||0),
         receivables:   parseFloat(receivables.v)||0,
         payables:      parseFloat(payables.v)||0,
         gst_receivable:parseFloat(gstRec.v)||0,

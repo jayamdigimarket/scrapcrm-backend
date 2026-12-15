@@ -81,8 +81,9 @@ router.post('/invoices', auth, async (req, res) => {
       branch_id: branch, invoice_number: invNo,
       invoice_date: d.invoice_date, customer_id: d.customer_id,
       bill_to_address: d.bill_to_address, ship_to_address: d.ship_to_address,
-      po_reference: d.po_reference, po_date: d.po_date,
+      po_reference: d.po_reference || d.cust_po_no || null, po_date: d.po_date || d.cust_po_date || null,
       vehicle_number: d.vehicle_number,
+      driver_name: d.driver_name || null, driver_mobile: d.driver_mobile || null,
       incoterms: d.incoterms || 'FOB Road',
       subtotal, cgst_amount: cgst, sgst_amount: sgst, igst_amount: igst,
       total_amount: total, amount_in_words: amountToWords(total),
@@ -125,14 +126,116 @@ router.post('/invoices', auth, async (req, res) => {
   } finally { conn.release(); }
 });
 
+// FULL EDIT of an invoice: header, customer, addresses, every line item.
+// Reverses the old stock deduction, applies the new one, recalculates totals and
+// keeps payments / credit notes already recorded against the invoice.
 router.put('/invoices/:id', auth, async (req, res) => {
+  const conn = await db.getConnection();
   try {
+    await conn.beginTransaction();
     const d = req.body;
-    await db.query(
-      `UPDATE invoices SET invoice_date=?,po_reference=?,vehicle_number=?,notes=? WHERE id=?`,
-      [d.invoice_date, d.po_reference, d.vehicle_number, d.notes, req.params.id]);
-    res.json({ message: 'Updated' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    const id = req.params.id;
+
+    const [[old]] = await conn.query('SELECT * FROM invoices WHERE id=?', [id]);
+    if (!old) throw new Error('Invoice not found');
+    const branch = old.branch_id;
+
+    // Header-only update (older screens send just a few fields and no items)
+    if (!Array.isArray(d.items)) {
+      await conn.query(
+        `UPDATE invoices SET invoice_date=?,po_reference=?,vehicle_number=?,notes=? WHERE id=?`,
+        [d.invoice_date || old.invoice_date, d.po_reference ?? old.po_reference,
+         d.vehicle_number ?? old.vehicle_number, d.notes ?? old.notes, id]);
+      await conn.commit();
+      return res.json({ message: 'Updated' });
+    }
+
+    const items = d.items.filter(i => i.material_id);
+    if (!items.length) throw new Error('Add at least one item');
+
+    // 1. Reverse old stock
+    const [oldItems] = await conn.query('SELECT * FROM invoice_items WHERE invoice_id=?', [id]);
+    for (const it of oldItems) {
+      await conn.query('UPDATE materials SET current_stock=current_stock+? WHERE id=?',
+        [parseFloat(it.quantity) || 0, it.material_id]);
+    }
+    await conn.query("DELETE FROM stock_movements WHERE reference_type='invoice' AND reference_id=?", [id]);
+    await conn.query('DELETE FROM invoice_items WHERE invoice_id=?', [id]);
+
+    // 2. New totals
+    let subtotal=0, cgst=0, sgst=0, igst=0;
+    items.forEach(item => {
+      subtotal += +item.taxable_value || 0;
+      cgst     += +item.cgst_amount  || 0;
+      sgst     += +item.sgst_amount  || 0;
+      igst     += +item.igst_amount  || 0;
+    });
+    const total = subtotal + cgst + sgst + igst;
+
+    // 3. Payments and credit notes already applied stay in force
+    const [[paid]] = await conn.query(
+      'SELECT COALESCE(SUM(amount),0) as v FROM payments WHERE invoice_id=?', [id]);
+    const [[cnApplied]] = await conn.query(
+      "SELECT COALESCE(SUM(applied_amount),0) as v FROM credit_notes WHERE invoice_id=? AND status='Applied'", [id]);
+    const amountPaid = parseFloat(paid.v) || 0;
+    const settled = amountPaid + (parseFloat(cnApplied.v) || 0);
+    const balance = Math.max(0, parseFloat((total - settled).toFixed(2)));
+    const payStatus = balance <= 0 ? 'Paid' : (settled > 0 ? 'Partial' : 'Unpaid');
+
+    const invoiceDate = d.invoice_date || old.invoice_date;
+    const ptText = String(d.payment_terms || old.payment_terms || '30');
+    const ptDays = /immediate|cod|cash/i.test(ptText) ? 0 : parseInt(ptText.match(/\d+/)?.[0] || '30');
+    const dueDate = new Date(invoiceDate);
+    dueDate.setDate(dueDate.getDate() + ptDays);
+
+    await conn.query('UPDATE invoices SET ? WHERE id=?', [{
+      invoice_date: invoiceDate,
+      customer_id: d.customer_id || old.customer_id,
+      bill_to_address: d.bill_to_address ?? old.bill_to_address,
+      ship_to_address: d.ship_to_address ?? old.ship_to_address,
+      po_reference: d.po_reference || d.cust_po_no || null,
+      po_date: d.po_date || d.cust_po_date || null,
+      vehicle_number: d.vehicle_number ?? old.vehicle_number,
+      driver_name: d.driver_name ?? old.driver_name,
+      driver_mobile: d.driver_mobile ?? old.driver_mobile,
+      incoterms: d.incoterms || old.incoterms || 'FOB Road',
+      subtotal, cgst_amount: cgst, sgst_amount: sgst, igst_amount: igst,
+      total_amount: total, amount_in_words: amountToWords(total),
+      amount_paid: amountPaid, balance_due: balance, payment_status: payStatus,
+      payment_terms: ptText, due_date: dueDate,
+      notes: d.notes ?? old.notes,
+    }, id]);
+
+    // 4. New items + stock deduction
+    for (const item of items) {
+      await conn.query('INSERT INTO invoice_items SET ?', [{
+        invoice_id: id, material_id: item.material_id,
+        description: item.description, hsn_code: item.hsn_code,
+        quantity: item.quantity, rate: item.rate,
+        taxable_value: item.taxable_value,
+        cgst_rate: item.cgst_rate||0, cgst_amount: item.cgst_amount||0,
+        sgst_rate: item.sgst_rate||0, sgst_amount: item.sgst_amount||0,
+        igst_rate: item.igst_rate||0, igst_amount: item.igst_amount||0,
+        total_value: item.total_value,
+      }]);
+      const [mat] = await conn.query('SELECT current_stock FROM materials WHERE id=?', [item.material_id]);
+      const newStock = (parseFloat(mat[0]?.current_stock) || 0) - parseFloat(item.quantity);
+      await conn.query('UPDATE materials SET current_stock=? WHERE id=?', [newStock, item.material_id]);
+      await conn.query('INSERT INTO stock_movements SET ?', [{
+        branch_id: branch, material_id: item.material_id,
+        movement_type: 'Sale', reference_type: 'invoice', reference_id: id,
+        quantity: -item.quantity, rate: item.rate, value: item.total_value,
+        balance_after: newStock, movement_date: invoiceDate,
+      }]);
+    }
+
+    await conn.commit();
+    res.json({ id: +id, invoice_number: old.invoice_number, total_amount: total, balance_due: balance, message: 'Invoice updated' });
+  } catch (e) {
+    await conn.rollback();
+    console.error('Invoice edit error:', e.message);
+    res.status(500).json({ error: e.message });
+  } finally { conn.release(); }
 });
 
 router.delete('/invoices/:id', auth, async (req, res) => {
@@ -549,6 +652,13 @@ router.put('/purchases/:id', auth, async (req, res) => {
     if (d.balance_due   !== undefined) updates.balance_due   = d.balance_due;
     if (d.payment_status !== undefined) updates.payment_status = d.payment_status;
     if (d.amount_paid   !== undefined) updates.amount_paid   = d.amount_paid;
+    // Edit Purchase screen fields
+    if (d.purchase_date)                    updates.purchase_date = d.purchase_date;
+    if (d.supplier_invoice_no !== undefined) updates.supplier_invoice_no = d.supplier_invoice_no || null;
+    if (d.vehicle_number !== undefined)     updates.vehicle_number = d.vehicle_number || '';
+    if (d.driver_name    !== undefined)     updates.driver_name    = d.driver_name || '';
+    if (d.payment_terms  !== undefined)     updates.payment_terms  = d.payment_terms || '';
+    if (d.notes          !== undefined)     updates.notes          = d.notes || '';
     if (Object.keys(updates).length > 0)
       await db.query('UPDATE purchases SET ? WHERE id=?', [updates, req.params.id]);
     res.json({ message: 'Purchase updated' });
@@ -800,6 +910,29 @@ router.post('/indents', auth, async (req, res) => {
       }
     }
     res.json({ id: r.insertId, indent_number: indentNo, message: 'Indent created' });
+  } catch(e) { res.status(500).json({ error: e.message }); }
+});
+
+// GET one indent with its items + the linked customer PO — used to pre-fill the invoice
+router.get('/indents/:id', auth, async (req, res) => {
+  try {
+    const [rows] = await db.query(`
+      SELECT ind.*, c.name as customer_name, c.gst_number, c.state as customer_state,
+        c.billing_address, c.shipping_address, c.payment_terms as customer_payment_terms
+      FROM indents ind JOIN customers c ON c.id=ind.customer_id
+      WHERE ind.id=?`, [req.params.id]);
+    if (!rows.length) return res.status(404).json({ error: 'Indent not found' });
+    const [items] = await db.query(`
+      SELECT ii.*, m.name as material_name, m.unit as material_unit,
+        m.hsn_code as mat_hsn, m.gst_rate, m.sale_rate, m.current_stock
+      FROM indent_items ii LEFT JOIN materials m ON m.id=ii.material_id
+      WHERE ii.indent_id=? ORDER BY ii.id`, [req.params.id]);
+    let customer_po = null;
+    if (rows[0].customer_po_id) {
+      const [po] = await db.query('SELECT * FROM customer_pos WHERE id=?', [rows[0].customer_po_id]);
+      customer_po = po[0] || null;
+    }
+    res.json({ ...rows[0], items, customer_po });
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
