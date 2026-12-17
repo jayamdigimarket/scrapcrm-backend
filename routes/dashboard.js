@@ -113,6 +113,21 @@ router.get('/', auth, async (req, res) => {
       WHERE po.branch_id=?
       ORDER BY po.po_date DESC LIMIT 6`, [branch]);
 
+    // ── Recent Customer POs (Open until dispatched qty covers ordered qty) ──
+    let recent_customer_pos = [];
+    try {
+      const [rows] = await db.query(`
+        SELECT cp.po_number, cp.po_date, cp.total_amount, c.name as customer_name,
+      (SELECT COALESCE(SUM(ii.quantity),0) FROM invoice_items ii JOIN invoices iv ON iv.id=ii.invoice_id
+         WHERE iv.customer_id=cp.customer_id AND iv.branch_id=cp.branch_id
+           AND (iv.customer_po_id=cp.id OR iv.po_reference=cp.po_number)) AS dispatched_qty,
+      (SELECT COALESCE(SUM(pi.quantity),0) FROM customer_po_items pi WHERE pi.po_id=cp.id) AS ordered_qty
+        FROM customer_pos cp JOIN customers c ON c.id=cp.customer_id
+        WHERE cp.branch_id=? ORDER BY cp.po_date DESC, cp.id DESC LIMIT 6`, [branch]);
+      recent_customer_pos = rows.map(r => ({ ...r,
+        status: (+r.dispatched_qty > 0 && +r.dispatched_qty >= +r.ordered_qty) ? 'Closed' : 'Open' }));
+    } catch (e) { console.error('recent_customer_pos', e.message); }
+
     // ── Stock Summary ─────────────────────────────────────────────────────────
     const [stock_summary] = await db.query(`
       SELECT m.name, m.current_stock, m.min_stock, m.unit, m.purchase_rate,
@@ -196,6 +211,7 @@ router.get('/', auth, async (req, res) => {
       },
       recent_invoices,
       recent_pos,
+      recent_customer_pos,
       stock_summary,
       production_summary,
       wages_summary: {

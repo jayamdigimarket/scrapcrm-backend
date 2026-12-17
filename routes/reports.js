@@ -8,47 +8,70 @@ router.get('/reports/pl', auth, async (req, res) => {
     const { branch_id, from, to } = req.query;
     const branch = branch_id || req.user.branch_id;
 
-    // INCOME
-    const [sales] = await db.query(
-      'SELECT COALESCE(SUM(total_amount),0) as val FROM invoices WHERE branch_id=? AND invoice_date BETWEEN ? AND ?',
+    const n = v => parseFloat(v) || 0;
+    // INCOME (GST is a pass-through, so sales are taken excluding GST)
+    const [[sales]] = await db.query(
+      'SELECT COALESCE(SUM(subtotal),0) v, COALESCE(SUM(cgst_amount+sgst_amount+igst_amount),0) gst FROM invoices WHERE branch_id=? AND invoice_date BETWEEN ? AND ?',
       [branch, from, to]);
-    const [cnTotal] = await db.query(
-      'SELECT COALESCE(SUM(cn.total_amount),0) as val FROM credit_notes cn JOIN invoices i ON i.id=cn.invoice_id WHERE i.branch_id=? AND cn.cn_date BETWEEN ? AND ? AND cn.status="Applied"',
-      [branch, from, to]);
-    const netSales = +sales[0].val - +cnTotal[0].val;
+    const [[cn]] = await db.query(
+      'SELECT COALESCE(SUM(subtotal),0) v FROM credit_notes WHERE branch_id=? AND status="Applied" AND cn_date BETWEEN ? AND ?',
+      [branch, from, to]).catch(() => [[{ v: 0 }]]);
+    const netSales = n(sales.v) - n(cn.v);
 
-    // EXPENDITURE
-    const [purchases] = await db.query(
-      'SELECT COALESCE(SUM(total_amount),0) as val FROM purchases WHERE branch_id=? AND purchase_date BETWEEN ? AND ?',
-      [branch, from, to]);
+    // COST OF GOODS SOLD = qty sold x weighted-average purchase cost (excl. GST)
+    const [[cogsRow]] = await db.query(`
+      SELECT COALESCE(SUM(ii.quantity * COALESCE(
+        (SELECT SUM(pi.taxable_value)/NULLIF(SUM(pi.quantity),0)
+           FROM purchase_items pi JOIN purchases p ON p.id=pi.purchase_id
+          WHERE pi.material_id=ii.material_id AND p.branch_id=?),
+        m.purchase_rate, 0)),0) v
+      FROM invoice_items ii
+      JOIN invoices i ON i.id=ii.invoice_id
+      JOIN materials m ON m.id=ii.material_id
+      WHERE i.branch_id=? AND i.invoice_date BETWEEN ? AND ?`, [branch, branch, from, to]);
+    const cogs = n(cogsRow.v);
+
+    // OPERATING EXPENSES
     const [expenses] = await db.query(
       'SELECT category, COALESCE(SUM(amount),0) as val FROM expenses WHERE branch_id=? AND expense_date BETWEEN ? AND ? GROUP BY category',
       [branch, from, to]);
-    const [salaries] = await db.query(
+    const [[salaries]] = await db.query(
       'SELECT COALESCE(SUM(wage_amount),0) as val FROM attendance WHERE branch_id=? AND attendance_date BETWEEN ? AND ?',
       [branch, from, to]);
+    const [[purchases]] = await db.query(
+      'SELECT COALESCE(SUM(subtotal),0) v, COALESCE(SUM(cgst_amount+sgst_amount+igst_amount),0) gst FROM purchases WHERE branch_id=? AND purchase_date BETWEEN ? AND ?',
+      [branch, from, to]);
 
-    const totalExpenses = +purchases[0].val + expenses.reduce((s,e)=>s+(+e.val||0),0) + +salaries[0].val;
-    const totalRevenue = netSales;
-    const netProfit = totalRevenue - totalExpenses;
+    const opExpenses = expenses.reduce((s, e) => s + n(e.val), 0) + n(salaries.val);
+    const grossProfit = netSales - cogs;
+    const netProfit = grossProfit - opExpenses;
+    const totalExpenses = cogs + opExpenses;
+    const netGst = n(sales.gst) - n(purchases.gst);
 
     const expenseItems = [
-      {label:"Material Purchases", value: +purchases[0].val},
-      ...expenses.map(e=>({label:e.category+" Expense", value:+e.val})),
-      {label:"Labour / Attendance Wages", value: +salaries[0].val},
+      { label: "Cost of Goods Sold (qty sold x avg purchase cost)", value: cogs },
+      ...expenses.map(e => ({ label: e.category + " Expense", value: n(e.val) })),
+      { label: "Labour / Attendance Wages", value: n(salaries.val) },
     ];
 
     res.json({
-      total_revenue: totalRevenue,
+      total_revenue: netSales,
       total_expenses: totalExpenses,
+      gross_profit: grossProfit,
       net_profit: netProfit,
       sections: [
-        { title:"Income", items:[
-          {label:"Sales (Invoices)", value:+sales[0].val},
-          {label:"Less: Credit Notes", value:-+cnTotal[0].val},
-          {label:"Net Sales", value:netSales},
-        ], total: totalRevenue },
-        { title:"Expenditure", items: expenseItems, total: totalExpenses },
+        { title: "Income", items: [
+          { label: "Sales (Invoices, excl. GST)", value: n(sales.v) },
+          { label: "Less: Credit Notes (excl. GST)", value: -n(cn.v) },
+          { label: "Net Sales", value: netSales },
+        ], total: netSales },
+        { title: "Expenditure", items: expenseItems, total: totalExpenses },
+        { title: "Memo (not in profit)", items: [
+          { label: "Purchases this period (excl. GST) - stock bought, not yet sold is not an expense", value: n(purchases.v) },
+          { label: "GST collected on sales", value: n(sales.gst) },
+          { label: "GST input credit on purchases", value: n(purchases.gst) },
+          { label: "Net GST payable to Govt", value: netGst },
+        ], total: netGst },
       ],
     });
   } catch(e) { res.status(500).json({ error: e.message }); }
@@ -215,7 +238,7 @@ router.get('/reports/balance', auth, async (req, res) => {
     const [gstPayable]  = await db.query(`
       SELECT COALESCE(SUM(cgst_amount+sgst_amount+igst_amount),0) as out_gst FROM invoices WHERE branch_id=?`, [branch]);
     const [gstInput]    = await db.query(`
-      SELECT COALESCE(SUM(cgst_amount+sgst_amount+igst_amount),0) as in_gst FROM purchases WHERE branch_id=?
+      SELECT COALESCE(SUM(cgst_amount+sgst_amount),0) as in_gst FROM purchases WHERE branch_id=?
       AND supplier_id IN (SELECT id FROM suppliers WHERE gst_registered=1)`, [branch]);
     const [totalSales]  = await db.query('SELECT COALESCE(SUM(total_amount),0) as val FROM invoices WHERE branch_id=?', [branch]);
     const [totalPur]    = await db.query('SELECT COALESCE(SUM(total_amount),0) as val FROM purchases WHERE branch_id=?', [branch]);

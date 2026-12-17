@@ -813,7 +813,11 @@ router.get('/customer-pos', auth, async (req, res) => {
   try {
     const branch = req.query.branch_id || req.user.branch_id;
     const [rows] = await db.query(`
-      SELECT cp.*, c.name as customer_name, c.gst_number
+      SELECT cp.*, c.name as customer_name, c.gst_number,
+      (SELECT COALESCE(SUM(ii.quantity),0) FROM invoice_items ii JOIN invoices iv ON iv.id=ii.invoice_id
+         WHERE iv.customer_id=cp.customer_id AND iv.branch_id=cp.branch_id
+           AND (iv.customer_po_id=cp.id OR iv.po_reference=cp.po_number)) AS dispatched_qty,
+      (SELECT COALESCE(SUM(pi.quantity),0) FROM customer_po_items pi WHERE pi.po_id=cp.id) AS ordered_qty
       FROM customer_pos cp
       JOIN customers c ON c.id=cp.customer_id
       WHERE cp.branch_id=? ORDER BY cp.po_date DESC`, [branch]);
@@ -821,11 +825,37 @@ router.get('/customer-pos', auth, async (req, res) => {
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
+// Optional columns on customer_pos are used only if they exist in the database
+let _cpoCols = null;
+async function customerPoCols() {
+  if (_cpoCols) return _cpoCols;
+  const [cols] = await db.query('SHOW COLUMNS FROM customer_pos');
+  _cpoCols = cols.map(c => c.Field);
+  return _cpoCols;
+}
+const CPO_EXTRA = ['buyer_address', 'shipping_address', 'incoterms'];
+
+async function saveCustomerPoItems(conn, poId, items) {
+  await conn.query('DELETE FROM customer_po_items WHERE po_id=?', [poId]);
+  for (const it of (items || [])) {
+    if (!it.material_id) continue;
+    await conn.query('INSERT INTO customer_po_items SET ?', [{
+      po_id: poId, material_id: it.material_id,
+      hsn_code: it.hsn_code||'', quantity: it.quantity||0,
+      unit: it.unit||'Kg', rate: it.rate||0,
+      taxable_value: it.taxable_value||0, total_value: it.total_value||0,
+    }]);
+  }
+}
+
 router.post('/customer-pos', auth, async (req, res) => {
+  const conn = await db.getConnection();
   try {
+    await conn.beginTransaction();
     const d = req.body;
     const branch = d.branch_id || req.user.branch_id;
-    const [r] = await db.query('INSERT INTO customer_pos SET ?', [{
+    const cols = await customerPoCols();
+    const row = {
       branch_id:      branch,
       customer_id:    d.customer_id,
       po_number:      d.po_number,
@@ -836,21 +866,52 @@ router.post('/customer-pos', auth, async (req, res) => {
       notes:          d.notes || '',
       status:         'Pending',
       created_by:     req.user.id,
-    }]);
-    // Save items
-    if (d.items && d.items.length) {
-      for (const it of d.items) {
-        if (!it.material_id) continue;
-        await db.query('INSERT INTO customer_po_items SET ?', [{
-          po_id: r.insertId, material_id: it.material_id,
-          hsn_code: it.hsn_code||'', quantity: it.quantity||0,
-          unit: it.unit||'Kg', rate: it.rate||0,
-          taxable_value: it.taxable_value||0, total_value: it.total_value||0,
-        }]);
-      }
-    }
+    };
+    CPO_EXTRA.forEach(k => { if (cols.includes(k) && d[k] !== undefined) row[k] = d[k] || ''; });
+    const [r] = await conn.query('INSERT INTO customer_pos SET ?', [row]);
+    await saveCustomerPoItems(conn, r.insertId, d.items);
+    await conn.commit();
     res.json({ id: r.insertId, message: 'Customer PO recorded' });
+  } catch(e) { await conn.rollback(); res.status(500).json({ error: e.message }); }
+  finally { conn.release(); }
+});
+
+// One customer PO with its item lines (used by the Edit screen)
+router.get('/customer-pos/:id', auth, async (req, res) => {
+  try {
+    const [rows] = await db.query(`
+      SELECT cp.*, c.name as customer_name, c.gst_number, c.state as customer_state
+      FROM customer_pos cp JOIN customers c ON c.id=cp.customer_id WHERE cp.id=?`, [req.params.id]);
+    if (!rows.length) return res.status(404).json({ error: 'Customer PO not found' });
+    const [items] = await db.query(`
+      SELECT i.*, m.name as material_name
+      FROM customer_po_items i LEFT JOIN materials m ON m.id=i.material_id
+      WHERE i.po_id=? ORDER BY i.id`, [req.params.id]);
+    res.json({ ...rows[0], items });
   } catch(e) { res.status(500).json({ error: e.message }); }
+});
+
+// FULL EDIT of a customer PO: header fields and every item line.
+// Without an `items` array only the header fields sent are updated (status sync etc.).
+router.put('/customer-pos/:id', auth, async (req, res) => {
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    const d = req.body;
+    const cols = await customerPoCols();
+    const upd = {};
+    ['customer_id','po_number','po_date','delivery_date','payment_terms','total_amount','notes','status',...CPO_EXTRA].forEach(k => {
+      if (d[k] === undefined || !cols.includes(k)) return;
+      upd[k] = (k === 'delivery_date') ? (d[k] || null) : d[k];
+    });
+    if (Object.keys(upd).length)
+      await conn.query('UPDATE customer_pos SET ? WHERE id=?', [upd, req.params.id]);
+    if (Array.isArray(d.items))
+      await saveCustomerPoItems(conn, req.params.id, d.items);
+    await conn.commit();
+    res.json({ message: 'Customer PO updated' });
+  } catch(e) { await conn.rollback(); res.status(500).json({ error: e.message }); }
+  finally { conn.release(); }
 });
 
 router.delete('/customer-pos/:id', auth, async (req, res) => {
