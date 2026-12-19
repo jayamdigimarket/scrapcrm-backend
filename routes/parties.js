@@ -67,7 +67,7 @@ router.get('/customers', auth, async (req, res) => {
     const [rows] = await db.query(`
       SELECT c.*, COALESCE(SUM(i.balance_due),0) as outstanding
       FROM customers c
-      LEFT JOIN invoices i ON i.customer_id=c.id AND i.payment_status!='Paid'
+      LEFT JOIN invoices i ON i.customer_id=c.id AND i.payment_status!='Paid' AND COALESCE(i.is_cancelled,0)=0
       WHERE c.branch_id=? AND c.is_active=1 ${search}
       GROUP BY c.id ORDER BY c.name`, args);
     res.json(rows);
@@ -204,7 +204,7 @@ router.get('/customers/:id/ledger', auth, async (req, res) => {
     const [invoices] = await db.query(`
       SELECT id, 'Invoice' as type, invoice_number as doc_no, invoice_date as date,
         total_amount as debit, 0 as credit, payment_status as status, po_reference as reference
-      FROM invoices WHERE customer_id=?`, [req.params.id]);
+      FROM invoices WHERE customer_id=? AND COALESCE(is_cancelled,0)=0`, [req.params.id]);
     const [payments] = await db.query(`
       SELECT p.id, 'Payment' as type, p.payment_number as doc_no,
         p.payment_date as date, 0 as debit, p.amount as credit, p.payment_mode as status,

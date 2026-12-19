@@ -36,20 +36,20 @@ router.get('/', auth, async (req, res) => {
     }
 
     // ── KPIs ─────────────────────────────────────────────────────────────────
-    const [[sales]]      = await db.query(`SELECT COALESCE(SUM(total_amount),0) v FROM invoices WHERE branch_id=? AND invoice_date BETWEEN ? AND ?`, [branch,dateFrom,dateTo]);
+    const [[sales]]      = await db.query(`SELECT COALESCE(SUM(total_amount),0) v FROM invoices WHERE COALESCE(is_cancelled,0)=0 AND branch_id=? AND invoice_date BETWEEN ? AND ?`, [branch,dateFrom,dateTo]);
     const [[purchases]]  = await db.query(`SELECT COALESCE(SUM(total_amount),0) v FROM purchases WHERE branch_id=? AND purchase_date BETWEEN ? AND ?`, [branch,dateFrom,dateTo]);
     const [[expenses]]   = await db.query(`SELECT COALESCE(SUM(amount),0) v FROM expenses WHERE branch_id=? AND expense_date BETWEEN ? AND ?`, [branch,dateFrom,dateTo]);
     const [[wages]]      = await db.query(`SELECT COALESCE(SUM(wage_amount),0) v FROM attendance WHERE branch_id=? AND attendance_date BETWEEN ? AND ?`, [branch,dateFrom,dateTo]);
-    const [[receivables]]= await db.query(`SELECT COALESCE(SUM(balance_due),0) v FROM invoices WHERE branch_id=? AND balance_due>0`, [branch]);
+    const [[receivables]]= await db.query(`SELECT COALESCE(SUM(balance_due),0) v FROM invoices WHERE COALESCE(is_cancelled,0)=0 AND branch_id=? AND balance_due>0`, [branch]);
     const [[payables]]   = await db.query(`SELECT COALESCE(SUM(balance_due),0) v FROM purchases WHERE branch_id=? AND balance_due>0`, [branch]);
     // GST Receivable = Total GST collected from customers in the period (for GST filing)
-    const [[gstRec]]     = await db.query(`SELECT COALESCE(SUM(cgst_amount+sgst_amount+igst_amount),0) v FROM invoices WHERE branch_id=? AND invoice_date BETWEEN ? AND ?`, [branch,dateFrom,dateTo]);
+    const [[gstRec]]     = await db.query(`SELECT COALESCE(SUM(cgst_amount+sgst_amount+igst_amount),0) v FROM invoices WHERE COALESCE(is_cancelled,0)=0 AND branch_id=? AND invoice_date BETWEEN ? AND ?`, [branch,dateFrom,dateTo]);
     // GST Payable = GST paid on purchases (input tax / what we owe to govt net)
     const [[gstPay]]     = await db.query(`SELECT COALESCE(SUM(cgst_amount+sgst_amount+igst_amount),0) v FROM purchases WHERE branch_id=? AND purchase_date BETWEEN ? AND ?`, [branch,dateFrom,dateTo]);
 
     // ── Profit & Loss (GST is a pass-through, so it is excluded from profit) ──
     // Sales (excl. GST) less applied credit notes
-    const [[salesEx]] = await db.query(`SELECT COALESCE(SUM(subtotal),0) v FROM invoices WHERE branch_id=? AND invoice_date BETWEEN ? AND ?`, [branch,dateFrom,dateTo]);
+    const [[salesEx]] = await db.query(`SELECT COALESCE(SUM(subtotal),0) v FROM invoices WHERE COALESCE(is_cancelled,0)=0 AND branch_id=? AND invoice_date BETWEEN ? AND ?`, [branch,dateFrom,dateTo]);
     const [[cnEx]]    = await db.query(`SELECT COALESCE(SUM(subtotal),0) v FROM credit_notes WHERE branch_id=? AND status='Applied' AND cn_date BETWEEN ? AND ?`, [branch,dateFrom,dateTo]).catch(()=>[[{v:0}]]);
     const [[purEx]]   = await db.query(`SELECT COALESCE(SUM(subtotal),0) v FROM purchases WHERE branch_id=? AND purchase_date BETWEEN ? AND ?`, [branch,dateFrom,dateTo]);
     // Cost of goods SOLD = qty sold in the period x weighted-average purchase cost of that material
@@ -60,7 +60,7 @@ router.get('/', auth, async (req, res) => {
           WHERE pi.material_id=ii.material_id AND p.branch_id=?),
         m.purchase_rate, 0)),0) v
       FROM invoice_items ii
-      JOIN invoices i ON i.id=ii.invoice_id
+      JOIN invoices i ON i.id=ii.invoice_id AND COALESCE(i.is_cancelled,0)=0
       JOIN materials m ON m.id=ii.material_id
       WHERE i.branch_id=? AND i.invoice_date BETWEEN ? AND ?`, [branch,branch,dateFrom,dateTo]);
     const salesNet   = (parseFloat(salesEx.v)||0) - (parseFloat(cnEx.v)||0);
@@ -75,7 +75,7 @@ router.get('/', auth, async (req, res) => {
         COALESCE(SUM(ii.taxable_value),0) as total_sales
       FROM invoice_items ii
       JOIN materials m ON m.id=ii.material_id
-      JOIN invoices i ON i.id=ii.invoice_id
+      JOIN invoices i ON i.id=ii.invoice_id AND COALESCE(i.is_cancelled,0)=0
       WHERE i.branch_id=? AND i.invoice_date BETWEEN ? AND ?
       GROUP BY ii.material_id ORDER BY total_sales DESC LIMIT 8`, [branch,dateFrom,dateTo]);
 
@@ -103,7 +103,7 @@ router.get('/', auth, async (req, res) => {
       SELECT i.invoice_number, i.invoice_date, i.total_amount, i.balance_due,
         i.payment_status, c.name as customer
       FROM invoices i JOIN customers c ON c.id=i.customer_id
-      WHERE i.branch_id=?
+      WHERE COALESCE(i.is_cancelled,0)=0 AND i.branch_id=?
       ORDER BY i.invoice_date DESC, i.id DESC LIMIT 10`, [branch]);
 
     // ── Recent POs ────────────────────────────────────────────────────────────
@@ -118,9 +118,9 @@ router.get('/', auth, async (req, res) => {
     try {
       const [rows] = await db.query(`
         SELECT cp.po_number, cp.po_date, cp.total_amount, c.name as customer_name,
-      (SELECT COALESCE(SUM(ii.quantity),0) FROM invoice_items ii JOIN invoices iv ON iv.id=ii.invoice_id
+      (SELECT COALESCE(SUM(ii.quantity),0) FROM invoice_items ii JOIN invoices iv ON iv.id=ii.invoice_id AND COALESCE(iv.is_cancelled,0)=0
          WHERE iv.customer_id=cp.customer_id AND iv.branch_id=cp.branch_id
-           AND (iv.customer_po_id=cp.id OR iv.po_reference=cp.po_number)) AS dispatched_qty,
+           AND iv.po_reference=cp.po_number AND COALESCE(iv.is_cancelled,0)=0) AS dispatched_qty,
       (SELECT COALESCE(SUM(pi.quantity),0) FROM customer_po_items pi WHERE pi.po_id=cp.id) AS ordered_qty
         FROM customer_pos cp JOIN customers c ON c.id=cp.customer_id
         WHERE cp.branch_id=? ORDER BY cp.po_date DESC, cp.id DESC LIMIT 6`, [branch]);

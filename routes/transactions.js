@@ -238,6 +238,50 @@ router.put('/invoices/:id', auth, async (req, res) => {
   } finally { conn.release(); }
 });
 
+// CANCEL an invoice: stock goes back automatically, invoice is kept (number stays used)
+// but excluded from sales, GST, receivables, ledger and profit.
+router.post('/invoices/:id/cancel', auth, async (req, res) => {
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    const id = req.params.id;
+    const [[inv]] = await conn.query('SELECT * FROM invoices WHERE id=? FOR UPDATE', [id]);
+    if (!inv) throw new Error('Invoice not found');
+    if (+inv.is_cancelled) throw new Error('Invoice is already cancelled');
+    const [[pay]] = await conn.query('SELECT COUNT(*) n FROM payments WHERE invoice_id=?', [id]);
+    if (pay.n > 0) throw new Error('Payments are recorded against this invoice. Delete/reverse the payment first, then cancel.');
+    const [[cn]] = await conn.query("SELECT COUNT(*) n FROM credit_notes WHERE invoice_id=? AND status='Applied'", [id]).catch(() => [[{ n: 0 }]]);
+    if (cn.n > 0) throw new Error('A credit note is applied to this invoice. Cancel the credit note first.');
+
+    const [items] = await conn.query('SELECT * FROM invoice_items WHERE invoice_id=?', [id]);
+    for (const it of items) {
+      const qty = parseFloat(it.quantity) || 0;
+      await conn.query('UPDATE materials SET current_stock=current_stock+? WHERE id=?', [qty, it.material_id]);
+      const [[mat]] = await conn.query('SELECT current_stock FROM materials WHERE id=?', [it.material_id]);
+      await conn.query('INSERT INTO stock_movements SET ?', [{
+        branch_id: inv.branch_id, material_id: it.material_id,
+        movement_type: 'Invoice Cancelled', reference_type: 'invoice_cancel', reference_id: id,
+        quantity: qty, rate: it.rate, value: it.total_value || 0,
+        balance_after: mat.current_stock, movement_date: new Date(),
+      }]).catch(async () => {
+        // movement_type may be an ENUM in older databases - retry with a plain type
+        await conn.query('INSERT INTO stock_movements SET ?', [{
+          branch_id: inv.branch_id, material_id: it.material_id,
+          movement_type: 'Return', reference_type: 'invoice_cancel', reference_id: id,
+          quantity: qty, rate: it.rate, value: it.total_value || 0,
+          balance_after: mat.current_stock, movement_date: new Date(),
+        }]);
+      });
+    }
+    await conn.query(
+      'UPDATE invoices SET is_cancelled=1, cancelled_at=NOW(), cancel_reason=?, balance_due=0 WHERE id=?',
+      [req.body?.reason || null, id]);
+    await conn.commit();
+    res.json({ message: 'Invoice cancelled and stock restored' });
+  } catch (e) { await conn.rollback(); res.status(500).json({ error: e.message }); }
+  finally { conn.release(); }
+});
+
 router.delete('/invoices/:id', auth, async (req, res) => {
   try {
     await db.query('DELETE FROM invoices WHERE id=?', [req.params.id]);
@@ -522,19 +566,45 @@ router.post('/purchase-orders', auth, async (req, res) => {
 
 // Update PO — status, payment_terms, incoterms, delivery_date, notes
 router.put('/purchase-orders/:id', auth, async (req, res) => {
+  const conn = await db.getConnection();
   try {
-    const { status, payment_terms, incoterms, delivery_date, notes } = req.body;
-    const fields = [], values = [];
-    if (status !== undefined)        { fields.push('status=?');        values.push(status); }
-    if (payment_terms !== undefined) { fields.push('payment_terms=?'); values.push(payment_terms); }
-    if (incoterms !== undefined)     { fields.push('incoterms=?');     values.push(incoterms); }
-    if (delivery_date !== undefined) { fields.push('delivery_date=?'); values.push(delivery_date || null); }
-    if (notes !== undefined)         { fields.push('notes=?');         values.push(notes); }
-    if (!fields.length) return res.json({ message: 'Nothing to update' });
-    values.push(req.params.id);
-    await db.query(`UPDATE purchase_orders SET ${fields.join(',')} WHERE id=?`, values);
+    await conn.beginTransaction();
+    const d = req.body;
+    const upd = {};
+    ['status','payment_terms','incoterms','notes','terms_conditions','supplier_id','supplier_type'].forEach(k => {
+      if (d[k] !== undefined) upd[k] = d[k];
+    });
+    if (d.delivery_date !== undefined) upd.delivery_date = d.delivery_date || null;
+    if (d.po_date) upd.po_date = d.po_date;
+
+    // FULL EDIT when an items array is sent: replace every line and recompute totals
+    if (Array.isArray(d.items)) {
+      let subtotal=0, cgst=0, sgst=0, igst=0;
+      const lines = d.items.filter(i => i.material_id);
+      if (!lines.length) throw new Error('At least one item is required');
+      await conn.query('DELETE FROM purchase_order_items WHERE po_id=?', [req.params.id]);
+      for (const item of lines) {
+        subtotal += +item.taxable_value || 0; cgst += +item.cgst_amount || 0;
+        sgst += +item.sgst_amount || 0;       igst += +item.igst_amount || 0;
+        await conn.query('INSERT INTO purchase_order_items SET ?', [{
+          po_id: req.params.id, material_id: item.material_id,
+          hsn_code: item.hsn_code, quantity: item.quantity, rate: item.rate,
+          taxable_value: item.taxable_value,
+          cgst_rate: item.cgst_rate||0, cgst_amount: item.cgst_amount||0,
+          sgst_rate: item.sgst_rate||0, sgst_amount: item.sgst_amount||0,
+          igst_rate: item.igst_rate||0, igst_amount: item.igst_amount||0,
+          total_value: item.total_value || item.taxable_value,
+        }]);
+      }
+      Object.assign(upd, { subtotal, cgst_amount: cgst, sgst_amount: sgst, igst_amount: igst,
+        total_amount: subtotal + cgst + sgst + igst });
+    }
+    if (!Object.keys(upd).length) { await conn.rollback(); return res.json({ message: 'Nothing to update' }); }
+    await conn.query('UPDATE purchase_orders SET ? WHERE id=?', [upd, req.params.id]);
+    await conn.commit();
     res.json({ message: 'PO updated!' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { await conn.rollback(); res.status(500).json({ error: e.message }); }
+  finally { conn.release(); }
 });
 
 // DELETE /purchase-orders/:id  ← THIS WAS MISSING (caused "Route not found" alert)
@@ -646,23 +716,102 @@ router.post('/supplier-advances', auth, async (req, res) => {
 
 // PUT /purchases/:id — update balance/status after payment
 router.put('/purchases/:id', auth, async (req, res) => {
+  const conn = await db.getConnection();
   try {
+    await conn.beginTransaction();
     const d = req.body;
+    const id = req.params.id;
+    const [[old]] = await conn.query('SELECT * FROM purchases WHERE id=?', [id]);
+    if (!old) throw new Error('Purchase not found');
     const updates = {};
     if (d.balance_due   !== undefined) updates.balance_due   = d.balance_due;
     if (d.payment_status !== undefined) updates.payment_status = d.payment_status;
     if (d.amount_paid   !== undefined) updates.amount_paid   = d.amount_paid;
-    // Edit Purchase screen fields
     if (d.purchase_date)                    updates.purchase_date = d.purchase_date;
     if (d.supplier_invoice_no !== undefined) updates.supplier_invoice_no = d.supplier_invoice_no || null;
     if (d.vehicle_number !== undefined)     updates.vehicle_number = d.vehicle_number || '';
     if (d.driver_name    !== undefined)     updates.driver_name    = d.driver_name || '';
     if (d.payment_terms  !== undefined)     updates.payment_terms  = d.payment_terms || '';
     if (d.notes          !== undefined)     updates.notes          = d.notes || '';
+
+    // FULL EDIT: supplier + every item line (stock, totals, balance and linked auto-PO are redone)
+    if (Array.isArray(d.items)) {
+      const branch = old.branch_id;
+      const supplierId = d.supplier_id || old.supplier_id;
+      const [[sup]] = await conn.query('SELECT * FROM suppliers WHERE id=?', [supplierId]);
+      if (!sup) throw new Error('Supplier not found');
+      const isGST = sup.gst_registered;
+      const date = d.purchase_date || old.purchase_date;
+
+      // 1. reverse old stock
+      const [oldItems] = await conn.query('SELECT * FROM purchase_items WHERE purchase_id=?', [id]);
+      for (const it of oldItems)
+        await conn.query('UPDATE materials SET current_stock=current_stock-? WHERE id=?', [it.quantity, it.material_id]);
+      await conn.query("DELETE FROM stock_movements WHERE reference_type='purchase' AND reference_id=?", [id]);
+      await conn.query('DELETE FROM purchase_items WHERE purchase_id=?', [id]);
+
+      // 2. insert new lines and add stock
+      let subtotal=0, cgst=0, sgst=0, igst=0;
+      const lines = d.items.filter(i => i.material_id);
+      if (!lines.length) throw new Error('At least one item is required');
+      for (const item of lines) {
+        subtotal += +item.taxable_value || 0; cgst += +item.cgst_amount || 0;
+        sgst += +item.sgst_amount || 0;       igst += +item.igst_amount || 0;
+        await conn.query('INSERT INTO purchase_items SET ?', [{
+          purchase_id: id, material_id: item.material_id,
+          hsn_code: item.hsn_code, quantity: item.quantity, rate: item.rate,
+          taxable_value: item.taxable_value,
+          cgst_rate:   isGST ? item.cgst_rate||0  : 0, cgst_amount: isGST ? item.cgst_amount||0 : 0,
+          sgst_rate:   isGST ? item.sgst_rate||0  : 0, sgst_amount: isGST ? item.sgst_amount||0 : 0,
+          igst_rate:   isGST ? item.igst_rate||0  : 0, igst_amount: isGST ? item.igst_amount||0 : 0,
+          total_value: item.total_value,
+        }]);
+        await conn.query('UPDATE materials SET current_stock=current_stock+? WHERE id=?', [item.quantity, item.material_id]);
+        const [[mat]] = await conn.query('SELECT current_stock FROM materials WHERE id=?', [item.material_id]);
+        await conn.query('INSERT INTO stock_movements SET ?', [{
+          branch_id: branch, material_id: item.material_id,
+          movement_type: 'Purchase', reference_type: 'purchase', reference_id: id,
+          quantity: item.quantity, rate: item.rate, value: item.total_value,
+          balance_after: mat.current_stock, movement_date: date,
+        }]);
+      }
+
+      // 3. totals, balance (payments/advances already made are kept), due date
+      const total = subtotal + cgst + sgst + igst;
+      const paid = parseFloat(old.amount_paid) || 0;
+      const balance = Math.max(0, total - paid);
+      const ptText = String(updates.payment_terms !== undefined ? updates.payment_terms : (old.payment_terms || '30 days'));
+      const ptDays = /immediate|cod|cash/i.test(ptText) ? 0 : parseInt(ptText.match(/\d+/)?.[0] || '30');
+      const due = new Date(date); due.setDate(due.getDate() + ptDays);
+      Object.assign(updates, {
+        supplier_id: supplierId, subtotal, cgst_amount: cgst, sgst_amount: sgst, igst_amount: igst,
+        total_amount: total, balance_due: balance, due_date: due,
+        payment_status: balance <= 0 ? 'Paid' : (paid > 0 ? 'Partial' : 'Unpaid'),
+      });
+
+      // 4. keep the auto-generated PO (non-GST supplier) in step
+      if (old.po_id) {
+        await conn.query('UPDATE purchase_orders SET ? WHERE id=?', [{
+          supplier_id: supplierId, po_date: date, subtotal, total_amount: subtotal,
+          vehicle_number: updates.vehicle_number !== undefined ? updates.vehicle_number : old.vehicle_number,
+          driver_name: updates.driver_name !== undefined ? updates.driver_name : old.driver_name,
+          payment_terms: ptText,
+        }, old.po_id]);
+        await conn.query('DELETE FROM purchase_order_items WHERE po_id=?', [old.po_id]);
+        for (const item of lines)
+          await conn.query('INSERT INTO purchase_order_items SET ?', [{
+            po_id: old.po_id, material_id: item.material_id, hsn_code: item.hsn_code,
+            quantity: item.quantity, rate: item.rate,
+            taxable_value: item.taxable_value, total_value: item.taxable_value,
+          }]);
+      }
+    }
     if (Object.keys(updates).length > 0)
-      await db.query('UPDATE purchases SET ? WHERE id=?', [updates, req.params.id]);
+      await conn.query('UPDATE purchases SET ? WHERE id=?', [updates, id]);
+    await conn.commit();
     res.json({ message: 'Purchase updated' });
-  } catch(e) { res.status(500).json({ error: e.message }); }
+  } catch(e) { await conn.rollback(); res.status(500).json({ error: e.message }); }
+  finally { conn.release(); }
 });
 
 // ── GRN (GOODS RECEIVED NOTE) ─────────────────────────────────────────────────
@@ -816,13 +965,24 @@ router.get('/customer-pos', auth, async (req, res) => {
       SELECT cp.*, c.name as customer_name, c.gst_number,
       (SELECT COALESCE(SUM(ii.quantity),0) FROM invoice_items ii JOIN invoices iv ON iv.id=ii.invoice_id
          WHERE iv.customer_id=cp.customer_id AND iv.branch_id=cp.branch_id
-           AND (iv.customer_po_id=cp.id OR iv.po_reference=cp.po_number)) AS dispatched_qty,
+           AND iv.po_reference=cp.po_number AND COALESCE(iv.is_cancelled,0)=0) AS dispatched_qty,
       (SELECT COALESCE(SUM(pi.quantity),0) FROM customer_po_items pi WHERE pi.po_id=cp.id) AS ordered_qty
       FROM customer_pos cp
       JOIN customers c ON c.id=cp.customer_id
       WHERE cp.branch_id=? ORDER BY cp.po_date DESC`, [branch]);
     res.json(rows);
-  } catch(e) { res.status(500).json({ error: e.message }); }
+  } catch(e) {
+    // Never hide the POs because of the dispatch calculation: fall back to the plain list
+    console.error('customer-pos list (with dispatch) failed:', e.message);
+    try {
+      const branch = req.query.branch_id || req.user.branch_id;
+      const [rows] = await db.query(`
+        SELECT cp.*, c.name as customer_name, c.gst_number
+        FROM customer_pos cp JOIN customers c ON c.id=cp.customer_id
+        WHERE cp.branch_id=? ORDER BY cp.po_date DESC`, [branch]);
+      res.json(rows);
+    } catch(e2) { res.status(500).json({ error: e2.message }); }
+  }
 });
 
 // Optional columns on customer_pos are used only if they exist in the database

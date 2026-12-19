@@ -11,7 +11,7 @@ router.get('/reports/pl', auth, async (req, res) => {
     const n = v => parseFloat(v) || 0;
     // INCOME (GST is a pass-through, so sales are taken excluding GST)
     const [[sales]] = await db.query(
-      'SELECT COALESCE(SUM(subtotal),0) v, COALESCE(SUM(cgst_amount+sgst_amount+igst_amount),0) gst FROM invoices WHERE branch_id=? AND invoice_date BETWEEN ? AND ?',
+      'SELECT COALESCE(SUM(subtotal),0) v, COALESCE(SUM(cgst_amount+sgst_amount+igst_amount),0) gst FROM invoices WHERE COALESCE(is_cancelled,0)=0 AND branch_id=? AND invoice_date BETWEEN ? AND ?',
       [branch, from, to]);
     const [[cn]] = await db.query(
       'SELECT COALESCE(SUM(subtotal),0) v FROM credit_notes WHERE branch_id=? AND status="Applied" AND cn_date BETWEEN ? AND ?',
@@ -26,7 +26,7 @@ router.get('/reports/pl', auth, async (req, res) => {
           WHERE pi.material_id=ii.material_id AND p.branch_id=?),
         m.purchase_rate, 0)),0) v
       FROM invoice_items ii
-      JOIN invoices i ON i.id=ii.invoice_id
+      JOIN invoices i ON i.id=ii.invoice_id AND COALESCE(i.is_cancelled,0)=0
       JOIN materials m ON m.id=ii.material_id
       WHERE i.branch_id=? AND i.invoice_date BETWEEN ? AND ?`, [branch, branch, from, to]);
     const cogs = n(cogsRow.v);
@@ -88,7 +88,7 @@ router.get('/reports/daybook', auth, async (req, res) => {
       SELECT i.invoice_date as date, 'Invoice' as type, i.invoice_number as doc_no,
         c.name as party, i.total_amount as debit, 0 as credit
       FROM invoices i JOIN customers c ON c.id=i.customer_id
-      WHERE i.branch_id=? AND i.invoice_date BETWEEN ? AND ?`, [branch,from,to]);
+      WHERE COALESCE(i.is_cancelled,0)=0 AND i.branch_id=? AND i.invoice_date BETWEEN ? AND ?`, [branch,from,to]);
 
     const [payments] = await db.query(`
       SELECT p.payment_date as date, 'Payment' as type, p.payment_number as doc_no,
@@ -150,7 +150,7 @@ router.get('/reports/receivables', auth, async (req, res) => {
         COALESCE(SUM(i.balance_due),0) as outstanding,
         DATEDIFF(CURDATE(), MIN(i.invoice_date)) as days_overdue
       FROM customers c
-      JOIN invoices i ON i.customer_id=c.id AND i.balance_due>0
+      JOIN invoices i ON i.customer_id=c.id AND i.balance_due>0 AND COALESCE(i.is_cancelled,0)=0
       WHERE c.branch_id=?
       GROUP BY c.id ORDER BY outstanding DESC`, [branch]);
     const total    = rows.reduce((s,r)=>s+(+r.outstanding||0), 0);
@@ -204,7 +204,7 @@ router.get('/reports/gst-summary', auth, async (req, res) => {
     const [outward] = await db.query(`
       SELECT COALESCE(SUM(cgst_amount),0) as cgst, COALESCE(SUM(sgst_amount),0) as sgst,
              COALESCE(SUM(igst_amount),0) as igst
-      FROM invoices WHERE branch_id=? AND invoice_date BETWEEN ? AND ?`, [branch,from,to]);
+      FROM invoices WHERE COALESCE(is_cancelled,0)=0 AND branch_id=? AND invoice_date BETWEEN ? AND ?`, [branch,from,to]);
     const [inward] = await db.query(`
       SELECT COALESCE(SUM(cgst_amount),0) as cgst, COALESCE(SUM(sgst_amount),0) as sgst,
              COALESCE(SUM(igst_amount),0) as igst
@@ -214,7 +214,7 @@ router.get('/reports/gst-summary', auth, async (req, res) => {
       SELECT i.invoice_number, i.invoice_date, c.name as customer, c.gst_number,
         i.subtotal, i.cgst_amount, i.sgst_amount, i.igst_amount, i.total_amount
       FROM invoices i JOIN customers c ON c.id=i.customer_id
-      WHERE i.branch_id=? AND i.invoice_date BETWEEN ? AND ? ORDER BY i.invoice_date`, [branch,from,to]);
+      WHERE COALESCE(i.is_cancelled,0)=0 AND i.branch_id=? AND i.invoice_date BETWEEN ? AND ? ORDER BY i.invoice_date`, [branch,from,to]);
     const output_gst = +outward[0].cgst + +outward[0].sgst + +outward[0].igst;
     const input_gst  = +inward[0].cgst  + +inward[0].sgst  + +inward[0].igst;
     res.json({
@@ -231,16 +231,16 @@ router.get('/reports/balance', auth, async (req, res) => {
     const { branch_id } = req.query;
     const branch = branch_id || req.user.branch_id;
 
-    const [receivables] = await db.query('SELECT COALESCE(SUM(balance_due),0) as val FROM invoices WHERE branch_id=?', [branch]);
+    const [receivables] = await db.query('SELECT COALESCE(SUM(balance_due),0) as val FROM invoices WHERE COALESCE(is_cancelled,0)=0 AND branch_id=?', [branch]);
     const [bankBalance] = await db.query('SELECT COALESCE(SUM(current_balance),0) as val FROM bank_accounts WHERE branch_id=? AND is_active=1', [branch]);
     const [stockVal]    = await db.query('SELECT COALESCE(SUM(current_stock*purchase_rate),0) as val FROM materials WHERE branch_id=? AND is_active=1', [branch]);
     const [payables]    = await db.query('SELECT COALESCE(SUM(balance_due),0) as val FROM purchases WHERE branch_id=?', [branch]);
     const [gstPayable]  = await db.query(`
-      SELECT COALESCE(SUM(cgst_amount+sgst_amount+igst_amount),0) as out_gst FROM invoices WHERE branch_id=?`, [branch]);
+      SELECT COALESCE(SUM(cgst_amount+sgst_amount+igst_amount),0) as out_gst FROM invoices WHERE COALESCE(is_cancelled,0)=0 AND branch_id=?`, [branch]);
     const [gstInput]    = await db.query(`
       SELECT COALESCE(SUM(cgst_amount+sgst_amount),0) as in_gst FROM purchases WHERE branch_id=?
       AND supplier_id IN (SELECT id FROM suppliers WHERE gst_registered=1)`, [branch]);
-    const [totalSales]  = await db.query('SELECT COALESCE(SUM(total_amount),0) as val FROM invoices WHERE branch_id=?', [branch]);
+    const [totalSales]  = await db.query('SELECT COALESCE(SUM(total_amount),0) as val FROM invoices WHERE COALESCE(is_cancelled,0)=0 AND branch_id=?', [branch]);
     const [totalPur]    = await db.query('SELECT COALESCE(SUM(total_amount),0) as val FROM purchases WHERE branch_id=?', [branch]);
     const [totalExp]    = await db.query('SELECT COALESCE(SUM(amount),0) as val FROM expenses WHERE branch_id=?', [branch]);
 
