@@ -117,7 +117,7 @@ router.get('/', auth, async (req, res) => {
     let recent_customer_pos = [];
     try {
       const [rows] = await db.query(`
-        SELECT cp.po_number, cp.po_date, cp.total_amount, c.name as customer_name,
+        SELECT cp.po_number, cp.po_date, cp.total_amount, cp.status, c.name as customer_name,
       (SELECT COALESCE(SUM(ii.quantity),0) FROM invoice_items ii JOIN invoices iv ON iv.id=ii.invoice_id AND COALESCE(iv.is_cancelled,0)=0
          WHERE iv.customer_id=cp.customer_id AND iv.branch_id=cp.branch_id
            AND iv.po_reference=cp.po_number AND COALESCE(iv.is_cancelled,0)=0) AS dispatched_qty,
@@ -125,7 +125,7 @@ router.get('/', auth, async (req, res) => {
         FROM customer_pos cp JOIN customers c ON c.id=cp.customer_id
         WHERE cp.branch_id=? ORDER BY cp.po_date DESC, cp.id DESC LIMIT 6`, [branch]);
       recent_customer_pos = rows.map(r => ({ ...r,
-        status: (+r.dispatched_qty > 0 && +r.dispatched_qty >= +r.ordered_qty) ? 'Closed' : 'Open' }));
+        status: (r.status === 'Closed' || (+r.dispatched_qty > 0 && +r.dispatched_qty >= +r.ordered_qty)) ? 'Closed' : 'Open' }));
     } catch (e) { console.error('recent_customer_pos', e.message); }
 
     // ── Stock Summary ─────────────────────────────────────────────────────────

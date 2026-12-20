@@ -1160,6 +1160,14 @@ router.get('/indents/:id', auth, async (req, res) => {
 router.put('/indents/:id', auth, async (req, res) => {
   try {
     await db.query('UPDATE indents SET ? WHERE id=?', [req.body, req.params.id]);
+    // Customer PO changed on the indent -> carry it to invoices already raised from this indent
+    if (req.body.customer_po_id) {
+      try {
+        const [[po]] = await db.query('SELECT po_number, po_date FROM customer_pos WHERE id=?', [req.body.customer_po_id]);
+        if (po) await db.query('UPDATE invoices SET po_reference=?, po_date=? WHERE indent_id=?',
+          [po.po_number, po.po_date, req.params.id]);
+      } catch (e) { console.error('indent->invoice PO sync skipped:', e.message); }
+    }
     res.json({ message: 'Updated' });
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
