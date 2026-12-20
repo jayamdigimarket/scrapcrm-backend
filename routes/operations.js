@@ -8,17 +8,7 @@ const bcrypt = require('bcryptjs');
 router.get('/materials', auth, async (req, res) => {
   try {
     const branch = req.query.branch_id || req.user.branch_id;
-    const [rows] = await db.query(`
-      SELECT m.*,
-        COALESCE(
-          (SELECT SUM(pi.taxable_value) / NULLIF(SUM(pi.quantity),0)
-           FROM purchase_items pi
-           JOIN purchases p ON p.id=pi.purchase_id
-           WHERE pi.material_id=m.id AND p.branch_id=?),
-          m.purchase_rate
-        ) as avg_purchase_price
-      FROM materials m
-      WHERE m.branch_id=? AND m.is_active=1 ORDER BY m.name`, [branch, branch]);
+    const [rows] = await db.query('SELECT * FROM materials WHERE branch_id=? AND is_active=1 ORDER BY name', [branch]);
     res.json(rows.map(s => ({...s, status: s.current_stock<=0?'Critical':s.current_stock<=s.min_stock?'Low':'Good'})));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -28,11 +18,10 @@ router.post('/materials', auth, async (req, res) => {
     const d = req.body;
     const [r] = await db.query('INSERT INTO materials SET ?', [{
       branch_id: d.branch_id || req.user.branch_id,
-      name: d.name, category: d.category||'General',
-      hsn_code: d.hsn_code, unit: d.unit||'Kg',
+      name: d.name, hsn_code: d.hsn_code, unit: d.unit||'Kg',
       purchase_rate: d.purchase_rate||0, sale_rate: d.sale_rate||0,
       gst_rate: d.gst_rate||18, current_stock: d.current_stock||0,
-      min_stock: d.min_stock||0, description: d.description||null,
+      min_stock: d.min_stock||0,
     }]);
     res.json({ id: r.insertId, message: 'Material created' });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -42,8 +31,10 @@ router.put('/materials/:id', auth, async (req, res) => {
   try {
     const d = req.body;
     await db.query(
-      'UPDATE materials SET name=?,category=?,hsn_code=?,unit=?,purchase_rate=?,sale_rate=?,gst_rate=?,min_stock=?,current_stock=?,description=? WHERE id=?',
-      [d.name,d.category||'General',d.hsn_code,d.unit||'Kg',d.purchase_rate,d.sale_rate,d.gst_rate,d.min_stock,d.current_stock,d.description||null,req.params.id]);
+      'UPDATE materials SET name=?,hsn_code=?,unit=?,purchase_rate=?,sale_rate=?,gst_rate=?,min_stock=?,current_stock=? WHERE id=?',
+      [d.name,d.hsn_code,d.unit||'Kg',d.purchase_rate,d.sale_rate,d.gst_rate,d.min_stock,d.current_stock,req.params.id]);
+    const status = +d.current_stock<=0?'Critical':+d.current_stock<=+d.min_stock?'Low':'Good';
+    await db.query('UPDATE materials SET status=? WHERE id=?', [status, req.params.id]);
     res.json({ message: 'Material updated' });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -136,28 +127,62 @@ router.post('/production', auth, async (req, res) => {
   finally { conn.release(); }
 });
 
-// PUT /production/:id — update (no stock adjustment)
+// Helper: reverse the stock effect of a production entry
+async function reverseProduction(conn, pe) {
+  await conn.query('UPDATE materials SET current_stock=current_stock+? WHERE id=?', [pe.input_quantity, pe.input_material_id]);
+  await conn.query('UPDATE materials SET current_stock=current_stock-? WHERE id=?', [pe.output_quantity, pe.output_material_id]);
+  await conn.query("DELETE FROM stock_movements WHERE reference_type='production' AND reference_id=?", [pe.id]);
+}
+async function applyProduction(conn, id, branch, d) {
+  for (const [matId, qty, type, sign] of [
+    [d.input_material_id,  d.input_quantity,  'Production Out', -1],
+    [d.output_material_id, d.output_quantity, 'Production In',   1],
+  ]) {
+    await conn.query('UPDATE materials SET current_stock=current_stock+? WHERE id=?', [sign * +qty, matId]);
+    const [[m]] = await conn.query('SELECT current_stock FROM materials WHERE id=?', [matId]);
+    await conn.query('INSERT INTO stock_movements SET ?', [{
+      branch_id: branch, material_id: matId, movement_type: type,
+      reference_type: 'production', reference_id: id,
+      quantity: sign * +qty, balance_after: m.current_stock, movement_date: d.production_date,
+    }]);
+  }
+}
+
+// PUT /production/:id — full edit: old stock effect reversed, new one applied
 router.put('/production/:id', auth, async (req, res) => {
+  const conn = await db.getConnection();
   try {
+    await conn.beginTransaction();
     const d = req.body;
-    await db.query(`UPDATE production_entries SET production_date=?,shift=?,
+    const [[old]] = await conn.query('SELECT * FROM production_entries WHERE id=?', [req.params.id]);
+    if (!old) throw new Error('Production entry not found');
+    await reverseProduction(conn, old);
+    await conn.query(`UPDATE production_entries SET production_date=?,shift=?,
       input_material_id=?,input_quantity=?,output_material_id=?,output_quantity=?,
       wastage_quantity=?,operator_name=?,notes=? WHERE id=?`,
       [d.production_date,d.shift,d.input_material_id,d.input_quantity,
        d.output_material_id,d.output_quantity,d.wastage_quantity||0,
        d.operator_name||'',d.notes||'',req.params.id]);
-    res.json({ message: 'Production entry updated' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    await applyProduction(conn, req.params.id, old.branch_id, d);
+    await conn.commit();
+    res.json({ message: 'Production entry updated and stock adjusted' });
+  } catch (e) { await conn.rollback(); res.status(500).json({ error: e.message }); }
+  finally { conn.release(); }
 });
 
-// DELETE /production/:id
+// DELETE /production/:id — stock effect is reversed (input added back, output removed)
 router.delete('/production/:id', auth, async (req, res) => {
+  const conn = await db.getConnection();
   try {
-    // Remove related stock movements
-    await db.query("DELETE FROM stock_movements WHERE reference_type='production' AND reference_id=?", [req.params.id]);
-    await db.query('DELETE FROM production_entries WHERE id=?', [req.params.id]);
-    res.json({ message: 'Production entry deleted' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    await conn.beginTransaction();
+    const [[old]] = await conn.query('SELECT * FROM production_entries WHERE id=?', [req.params.id]);
+    if (!old) throw new Error('Production entry not found');
+    await reverseProduction(conn, old);
+    await conn.query('DELETE FROM production_entries WHERE id=?', [req.params.id]);
+    await conn.commit();
+    res.json({ message: 'Production entry deleted and stock reversed' });
+  } catch (e) { await conn.rollback(); res.status(500).json({ error: e.message }); }
+  finally { conn.release(); }
 });
 
 // ── ATTENDANCE ───────────────────────────────────────────────────────────────
@@ -423,17 +448,6 @@ router.put('/users/:id', auth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-router.delete('/users/:id', auth, async (req, res) => {
-  try {
-    if (req.user.role !== 'superadmin') return res.status(403).json({ error: 'Forbidden' });
-    const [target] = await db.query('SELECT role FROM users WHERE id=?', [req.params.id]);
-    if (!target.length) return res.status(404).json({ error: 'User not found' });
-    if (target[0].role === 'superadmin') return res.status(403).json({ error: 'Cannot delete superadmin user' });
-    await db.query('DELETE FROM users WHERE id=?', [req.params.id]);
-    res.json({ message: 'User deleted' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
 // ── SETTINGS ─────────────────────────────────────────────────────────────────
 
 router.get('/settings', auth, async (req, res) => {
@@ -515,97 +529,6 @@ router.post('/import/:type', auth, upload.single('file'), async (req, res) => {
     }
     res.json({ inserted, errors, message: `Imported ${inserted} records` });
   } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-// ── RECALCULATE STOCK ────────────────────────────────────────────────────────
-router.post('/recalculate-stock', auth, async (req, res) => {
-  const conn = await db.getConnection();
-  try {
-    await conn.beginTransaction();
-    const branch = req.body.branch_id || req.user.branch_id;
-
-    // Get all active materials for this branch
-    const [mats] = await conn.query('SELECT id FROM materials WHERE branch_id=? AND is_active=1', [branch]);
-
-    for (const mat of mats) {
-      // Sum all purchases
-      const [[purSum]] = await conn.query(
-        `SELECT COALESCE(SUM(pi.quantity),0) as total
-         FROM purchase_items pi
-         JOIN purchases p ON p.id=pi.purchase_id
-         WHERE pi.material_id=? AND p.branch_id=?`,
-        [mat.id, branch]);
-
-      // Sum all sales/invoices
-      const [[saleSum]] = await conn.query(
-        `SELECT COALESCE(SUM(ii.quantity),0) as total
-         FROM invoice_items ii
-         JOIN invoices i ON i.id=ii.invoice_id
-         WHERE ii.material_id=? AND i.branch_id=?`,
-        [mat.id, branch]);
-
-      // Sum credit note returns (goods came back)
-      const [[cnSum]] = await conn.query(
-        `SELECT COALESCE(SUM(ci.quantity),0) as total
-         FROM credit_note_items ci
-         JOIN credit_notes cn ON cn.id=ci.cn_id
-         WHERE ci.material_id=? AND cn.branch_id=?`,
-        [mat.id, branch]).catch(() => [[{total:0}]]);
-
-      const newStock = parseFloat(purSum.total) - parseFloat(saleSum.total) + parseFloat(cnSum.total||0);
-
-      await conn.query('UPDATE materials SET current_stock=? WHERE id=?', [newStock, mat.id]);
-    }
-
-    // Rebuild stock_movements with correct balance_after
-    // Delete old movements
-    await conn.query('DELETE FROM stock_movements WHERE branch_id=?', [branch]);
-
-    // Re-insert purchase movements
-    const [purMoves] = await conn.query(
-      `SELECT p.branch_id, pi.material_id, pi.quantity, pi.rate, pi.total_value, p.purchase_date, p.id as ref_id
-       FROM purchase_items pi JOIN purchases p ON p.id=pi.purchase_id
-       WHERE p.branch_id=? ORDER BY p.purchase_date ASC, p.id ASC`, [branch]);
-
-    // Re-insert sale movements
-    const [saleMoves] = await conn.query(
-      `SELECT i.branch_id, ii.material_id, ii.quantity, ii.rate, ii.total_value, i.invoice_date as purchase_date, i.id as ref_id
-       FROM invoice_items ii JOIN invoices i ON i.id=ii.invoice_id
-       WHERE i.branch_id=? ORDER BY i.invoice_date ASC, i.id ASC`, [branch]);
-
-    // Combine and sort by date
-    const allMoves = [
-      ...purMoves.map(m=>({...m, type:'Purchase', qty: +m.quantity})),
-      ...saleMoves.map(m=>({...m, type:'Sale', qty: -m.quantity})),
-    ].sort((a,b) => new Date(a.purchase_date) - new Date(b.purchase_date));
-
-    // Calculate running balance per material
-    const balances = {};
-    for (const mv of allMoves) {
-      if (!balances[mv.material_id]) balances[mv.material_id] = 0;
-      balances[mv.material_id] += mv.qty;
-      await conn.query('INSERT INTO stock_movements SET ?', [{
-        branch_id: branch,
-        material_id: mv.material_id,
-        movement_type: mv.type,
-        reference_type: mv.type==='Purchase'?'purchase':'invoice',
-        reference_id: mv.ref_id,
-        quantity: mv.qty,
-        rate: mv.rate,
-        value: mv.total_value,
-        balance_after: balances[mv.material_id],
-        movement_date: mv.purchase_date,
-      }]);
-    }
-
-    await conn.commit();
-    res.json({ message: `Stock recalculated for ${mats.length} materials. Movements rebuilt.` });
-  } catch(e) {
-    await conn.rollback();
-    res.status(500).json({ error: e.message });
-  } finally {
-    conn.release();
-  }
 });
 
 module.exports = router;
