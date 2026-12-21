@@ -64,10 +64,15 @@ router.delete('/materials/:id', auth, async (req, res) => {
 router.get('/stock-movements', auth, async (req, res) => {
   try {
     const branch = req.query.branch_id || req.user.branch_id;
+    const where = ['sm.branch_id=?']; const args = [branch];
+    if (req.query.from)        { where.push('sm.movement_date>=?'); args.push(req.query.from); }
+    if (req.query.to)          { where.push('sm.movement_date<=?'); args.push(req.query.to); }
+    if (req.query.material_id) { where.push('sm.material_id=?');    args.push(req.query.material_id); }
+    const limit = req.query.all ? '' : 'LIMIT 100';
     const [rows] = await db.query(`
       SELECT sm.*, m.name as material_name, m.unit
       FROM stock_movements sm JOIN materials m ON m.id=sm.material_id
-      WHERE sm.branch_id=? ORDER BY sm.movement_date DESC, sm.id DESC LIMIT 100`, [branch]);
+      WHERE ${where.join(' AND ')} ORDER BY sm.movement_date DESC, sm.id DESC ${limit}`, args);
     res.json(rows);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
