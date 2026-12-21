@@ -1,6 +1,7 @@
 const router = require('express').Router();
 const auth   = require('../middleware/auth');
 const db     = require('../config/db');
+const { movingAverage, cogsBetween } = require('../config/costing');
 
 // ── P&L REPORT ───────────────────────────────────────────
 router.get('/reports/pl', auth, async (req, res) => {
@@ -29,7 +30,9 @@ router.get('/reports/pl', auth, async (req, res) => {
       JOIN invoices i ON i.id=ii.invoice_id AND COALESCE(i.is_cancelled,0)=0
       JOIN materials m ON m.id=ii.material_id
       WHERE i.branch_id=? AND i.invoice_date BETWEEN ? AND ?`, [branch, branch, from, to]);
-    const cogs = n(cogsRow.v);
+    let cogs = n(cogsRow.v);
+    try { const mv = await movingAverage(branch); cogs = cogsBetween(mv.cogs, from, to); }
+    catch (e) { console.error('moving average COGS failed, using simple average:', e.message); }
 
     // OPERATING EXPENSES
     const [expenses] = await db.query(

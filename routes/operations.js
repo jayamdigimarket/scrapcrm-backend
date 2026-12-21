@@ -2,6 +2,7 @@ const router = require('express').Router();
 const auth   = require('../middleware/auth');
 const db     = require('../config/db');
 const bcrypt = require('bcryptjs');
+const { movingAverage } = require('../config/costing');
 
 // ── MATERIALS / STOCK ────────────────────────────────────────────────────────
 
@@ -19,7 +20,12 @@ router.get('/materials', auth, async (req, res) => {
         ) as avg_purchase_price
       FROM materials m
       WHERE m.branch_id=? AND m.is_active=1 ORDER BY m.name`, [branch, branch]);
-    res.json(rows.map(s => ({...s, status: s.current_stock<=0?'Critical':s.current_stock<=s.min_stock?'Low':'Good'})));
+    // Average cost = moving weighted average (existing stock + new purchases, sales don't change it)
+    let mv = null;
+    try { mv = await movingAverage(branch); } catch (e) { console.error('moving average failed, using simple average:', e.message); }
+    res.json(rows.map(s => ({...s,
+      avg_purchase_price: mv && mv.avg[s.id] > 0 ? Math.round(mv.avg[s.id]*100)/100 : s.avg_purchase_price,
+      status: s.current_stock<=0?'Critical':s.current_stock<=s.min_stock?'Low':'Good'})));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 

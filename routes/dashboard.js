@@ -1,6 +1,7 @@
 const router = require('express').Router();
 const auth   = require('../middleware/auth');
 const db     = require('../config/db');
+const { movingAverage, cogsBetween } = require('../config/costing');
 
 router.get('/', auth, async (req, res) => {
   try {
@@ -64,7 +65,10 @@ router.get('/', auth, async (req, res) => {
       JOIN materials m ON m.id=ii.material_id
       WHERE i.branch_id=? AND i.invoice_date BETWEEN ? AND ?`, [branch,branch,dateFrom,dateTo]);
     const salesNet   = (parseFloat(salesEx.v)||0) - (parseFloat(cnEx.v)||0);
-    const cogsVal    = parseFloat(cogsRow.v)||0;
+    let cogsVal      = parseFloat(cogsRow.v)||0;
+    let movingAvg    = null;
+    try { movingAvg = await movingAverage(branch); cogsVal = cogsBetween(movingAvg.cogs, dateFrom, dateTo); }
+    catch (e) { console.error('moving average COGS failed, using simple average:', e.message); }
     const grossProfit= salesNet - cogsVal;
     const netProfitVal = grossProfit - (parseFloat(expenses.v)||0) - (parseFloat(wages.v)||0);
 
@@ -140,6 +144,15 @@ router.get('/', auth, async (req, res) => {
           m.purchase_rate
         ) as avg_purchase_price
       FROM materials m WHERE m.branch_id=? AND m.is_active=1 ORDER BY m.current_stock ASC`, [branch, branch]);
+    // Use the moving weighted-average cost (existing stock + new purchases) for the average price
+    if (movingAvg) {
+      const [ids] = await db.query('SELECT id, name FROM materials WHERE branch_id=?', [branch]);
+      const byName = {}; ids.forEach(r => { byName[r.name] = r.id; });
+      stock_summary.forEach(s => {
+        const a = movingAvg.avg[byName[s.name]];
+        if (a > 0) s.avg_purchase_price = Math.round(a * 100) / 100;
+      });
+    }
 
     // ── Production Summary ────────────────────────────────────────────────────
     const [production_summary] = await db.query(`
