@@ -1,4 +1,5 @@
-// Moving weighted-average costing (perpetual average).
+// FIFO costing (oldest stock is sold first; remaining stock is valued at the newest purchase prices).
+// Old note (superseded):
 //  - Purchase : new avg = (stock x avg + qty x cost) / (stock + qty)
 //  - Sale     : stock goes down, average stays the same; cost of goods sold = qty x avg at that moment
 //  - Production: input is used at its average; output carries that cost (wastage cost is absorbed)
@@ -35,31 +36,49 @@ async function movingAverage(branch, conn) {
   const day = x => String(x instanceof Date ? x.toISOString() : x).slice(0, 10);
   ev.sort((a, b) => day(a.d).localeCompare(day(b.d)) || a.k - b.k || a.oid - b.oid);
 
+  // FIFO layers per material: oldest purchases are sold first, so the stock that is left
+// is valued at the price of the newest purchases.
   const st = {};
-  mats.forEach(m => { st[m.id] = { qty: 0, avg: +m.purchase_rate || 0 }; });
-  const get = id => (st[id] = st[id] || { qty: 0, avg: 0 });
+  mats.forEach(m => { st[m.id] = { layers: [], last: +m.purchase_rate || 0 }; });
+  const get = id => (st[id] = st[id] || { layers: [], last: 0 });
   const receive = (s, qty, totalCost) => {
-    const unit = qty > 0 ? totalCost / qty : s.avg;
-    if (s.qty <= 0) s.avg = unit; else s.avg = (s.qty * s.avg + totalCost) / (s.qty + qty);
-    s.qty += qty;
+    if (qty <= 0) return;
+    const unit = totalCost / qty;
+    s.layers.push({ qty, unit });
+    s.last = unit;
+  };
+  // take qty from the oldest layers; anything beyond the layers is costed at the last known unit cost
+  const consume = (s, qty) => {
+    let need = qty, cost = 0;
+    while (need > 1e-9 && s.layers.length) {
+      const L = s.layers[0];
+      const take = Math.min(L.qty, need);
+      cost += take * L.unit; L.qty -= take; need -= take;
+      if (L.qty <= 1e-9) s.layers.shift();
+    }
+    if (need > 1e-9) cost += need * s.last;
+    return cost;
   };
   const cogs = []; // { date, material_id, qty, cost }
   for (const e of ev) {
     if (e.t === 'P') receive(get(e.m), e.qty, e.cost);
-    else if (e.t === 'A') get(e.m).qty += e.qty;
-    else if (e.t === 'S') {
+    else if (e.t === 'A') {
       const s = get(e.m);
-      cogs.push({ date: day(e.d), material_id: e.m, qty: e.qty, cost: e.qty * s.avg });
-      s.qty -= e.qty;
+      if (e.qty >= 0) receive(s, e.qty, e.qty * s.last); else consume(s, -e.qty);
+    } else if (e.t === 'S') {
+      const s = get(e.m);
+      cogs.push({ date: day(e.d), material_id: e.m, qty: e.qty, cost: consume(s, e.qty) });
     } else if (e.t === 'PR') {
-      const si = get(e.r.input_material_id);
-      const inCost = (+e.r.input_quantity) * si.avg;
-      si.qty -= +e.r.input_quantity;
+      const inCost = consume(get(e.r.input_material_id), +e.r.input_quantity);
       receive(get(e.r.output_material_id), +e.r.output_quantity, inCost);
     }
   }
   const avg = {};
-  Object.keys(st).forEach(id => { avg[id] = st[id].avg; });
+  Object.keys(st).forEach(id => {
+    const s = st[id];
+    const q = s.layers.reduce((x, L) => x + L.qty, 0);
+    avg[id] = q > 0 ? s.layers.reduce((x, L) => x + L.qty * L.unit, 0) / q : s.last;
+  });
   return { avg, cogs };
 }
 
